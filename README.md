@@ -74,12 +74,20 @@ and plugging in headphones mutes both correctly.
    stream with channel 0 (left only), and its format is copied from
    `DAC 0x11`. This fights the HDA parser, which does not know that
    `DAC 0x22` is part of a playback path and would otherwise reset it.
-3. **Mirrors the ALSA "Speaker Playback Volume"** from `DAC 0x11` amp to
-   `DAC 0x22` amp with a calibrated −10 offset, preserving the mute bit
-   (bit 7), so that plugging headphones silences both speakers.
-4. **Recovers after suspend/resume**: when it detects the AW88298 powered
+3. **Mirrors the ALSA "Speaker Playback Volume"** from the *left* half
+   of the `DAC 0x11` amp (Front Left) to `DAC 0x22` amp with a calibrated
+   −10 offset, preserving the mute bit (bit 7), so that plugging headphones
+   silences both speakers and the balance slider behaves. `DAC 0x22` is
+   read back on every tick and re-asserted if anything else changed it.
+4. **Recovers after suspend/resume**: on every system resume (detected
+   through `/sys/power/suspend_stats/success`, so it works with both
+   `s2idle` and `deep` sleep), and whenever it finds the AW88298 powered
    down, it power-cycles `DAC 0x22` and `pin 0x1d` (`D3 → D0`) to wake up
    the SN6180's internal I2S link, then re-initializes the AW88298.
+5. **Finds the codec by name**: the HDA card index of the Conexant SN6180
+   is not stable (Fedora 44 moved it from card 1 to card 2), so the daemon
+   looks it up in `/proc/asound/card*/codec#*` instead of assuming
+   `hwC1D0`.
 
 ## Diagnostic tools
 

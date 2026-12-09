@@ -15,7 +15,25 @@
 #
 # Copyright (C) 2026 Francisco Montañés García <fco.gmon@gmail.com>
 
-HDA_DEV="/dev/snd/hwC1D0"
+# Find the HDA hwdep node of the Conexant SN6180. The card index is not
+# stable across kernels/distros: on Fedora 43 the SN6180 was card 1, but
+# on Fedora 44 the HDMI codec took card 1 and the SN6180 moved to card 2,
+# which silently left the left speaker dead with a hardcoded hwC1D0.
+detect_hda_dev() {
+    local f card codec
+    for f in /proc/asound/card*/codec#*; do
+        [ -r "$f" ] || continue
+        if grep -q 'Conexant SN6180' "$f" 2>/dev/null; then
+            card=$(printf '%s' "$f" | sed -nE 's|.*/card([0-9]+)/codec#([0-9]+)$|\1|p')
+            codec=$(printf '%s' "$f" | sed -nE 's|.*/card([0-9]+)/codec#([0-9]+)$|\2|p')
+            printf '/dev/snd/hwC%sD%s' "$card" "$codec"
+            return 0
+        fi
+    done
+    return 1
+}
+HDA_DEV="$(detect_hda_dev)"
+HDA_DEV="${HDA_DEV:-/dev/snd/hwC1D0}"
 I2C_BUS=0
 I2C_ADDR=0x34
 POLL_INTERVAL=1  # seconds (>1s to stay out of the audio path)
@@ -151,41 +169,81 @@ apply_stream() {
     log "Stream $stream_id: DAC 0x11=$stream_r(R) DAC 0x22=$stream_l(L) fmt=$format"
 }
 
-# Sync the DAC 0x22 amp with the DAC 0x11 amp, applying a calibrated
-# offset. Runs on every tick of the main loop so it tracks the slider.
+# Sync the DAC 0x22 amp with the *left* half of the DAC 0x11 amp (ALSA
+# "Speaker" Front Left), applying a calibrated offset. Runs on every
+# tick of the main loop so it tracks the slider.
+#
+# The AW88298 plays the left channel, so it has to follow Front Left.
+# Earlier versions read the right half (0x8000), which is invisible for
+# plain volume changes (both halves move together) but muted the left
+# speaker when the balance slider was moved fully to the left.
+#
+# DAC 0x22 is read back on every tick and re-asserted whenever it does
+# not hold the expected value, not only when the slider moves. It has no
+# ALSA control, so this daemon is its only owner, and anything that
+# writes it behind our back (an interrupted tuning session, a codec
+# reset) would otherwise stick until the next slider move.
+#
+# Both fixes were reported by @stefangruehn in issue #3.
+#
 # Honors bit 7 (MUTE) of the DAC 0x11 amp so that plugging in
 # headphones (PipeWire mutes DAC 0x11 -> 0x80) also mutes the left
 # speaker.
 mirror_volume() {
-    local vol_11
-    vol_11=$($HDAVERB $HDA_DEV 0x11 0xb00 0x8000 2>/dev/null | grep "value" | awk '{print $NF}')
+    local vol_11 cur_l cur_r
+    vol_11=$($HDAVERB $HDA_DEV 0x11 0xb00 0xa000 2>/dev/null | grep "value" | awk '{print $NF}')
     [[ -z "$vol_11" ]] && return
     local v11=$(( vol_11 ))
     local muted=$(( v11 & 0x80 ))
     local gain=$(( v11 & 0x7f ))
-    local v22 sig
+    local want sig
     if (( muted )); then
-        v22=0
+        want=$(( 0x80 ))  # mute=1, gain=0
         sig="muted"
     else
-        v22=$(( gain - VOL_OFFSET ))
-        (( v22 < 0 )) && v22=0
-        (( v22 > 0x4a )) && v22=0x4a
-        sig="$v22"
+        want=$(( gain - VOL_OFFSET ))
+        (( want < 0 )) && want=0
+        (( want > 0x4a )) && want=$(( 0x4a ))
+        sig="$want"
     fi
+
+    cur_l=$($HDAVERB $HDA_DEV 0x22 0xb00 0xa000 2>/dev/null | grep "value" | awk '{print $NF}')
+    cur_r=$($HDAVERB $HDA_DEV 0x22 0xb00 0x8000 2>/dev/null | grep "value" | awk '{print $NF}')
+    if [[ "$sig" == "$LAST_VOL" && -n "$cur_l" && -n "$cur_r" ]] \
+       && (( cur_l == want && cur_r == want )); then
+        return
+    fi
+
+    # 0xb0xx = output amp, both halves; 0x90xx = output amp, right half
+    $HDAVERB $HDA_DEV 0x22 0x300 $(printf "0xb0%02x" $want) > /dev/null 2>&1
+    $HDAVERB $HDA_DEV 0x22 0x300 $(printf "0x90%02x" $want) > /dev/null 2>&1
     if [[ "$sig" != "$LAST_VOL" ]]; then
         if (( muted )); then
-            # 0xb080 = output L+R, mute=1, gain=0
-            $HDAVERB $HDA_DEV 0x22 0x300 0xb080 > /dev/null 2>&1
-            $HDAVERB $HDA_DEV 0x22 0x300 0x9080 > /dev/null 2>&1
-            log "Vol mirror: DAC 0x11=0x$(printf "%02x" $v11) [MUTED] -> DAC 0x22 muted"
+            log "Vol mirror: DAC 0x11 L=0x$(printf "%02x" $v11) [MUTED] -> DAC 0x22 muted"
         else
-            $HDAVERB $HDA_DEV 0x22 0x300 $(printf "0xb0%02x" $v22) > /dev/null 2>&1
-            $HDAVERB $HDA_DEV 0x22 0x300 $(printf "0x90%02x" $v22) > /dev/null 2>&1
-            log "Vol mirror: DAC 0x11=0x$(printf "%02x" $v11) -> DAC 0x22=0x$(printf "%02x" $v22)"
+            log "Vol mirror: DAC 0x11 L=0x$(printf "%02x" $v11) -> DAC 0x22=0x$(printf "%02x" $want)"
         fi
-        LAST_VOL="$sig"
+    else
+        log "DAC 0x22 amp drifted (L=${cur_l:-?} R=${cur_r:-?}), re-asserted 0x$(printf "%02x" $want)"
     fi
+    LAST_VOL="$sig"
+}
+
+# Number of completed system suspends since boot. Bumps on both s2idle
+# and deep (S3) sleep, so it detects a resume even when the AW88298 kept
+# its registers (s2idle) and the power-down check below never fires.
+suspend_count() {
+    cat /sys/power/suspend_stats/success 2>/dev/null || echo 0
+}
+
+# True if the AW88298 is in power-down: SYSCTRL (0x04) PWDN (bit 0) or
+# AMPPD (bit 1) set. Prints nothing and returns false on an I2C error so
+# that a transient read failure does not trigger a re-initialisation.
+amp_powered_down() {
+    local be
+    be=$(read_reg_be 0x04)
+    [[ -n "$be" ]] || return 1
+    (( (0x$be & 0x3) != 0 ))
 }
 
 cleanup() {
@@ -201,10 +259,23 @@ cleanup() {
 
 trap cleanup SIGINT SIGTERM
 
-log "AW88298 daemon started (poll=${POLL_INTERVAL}s)"
+log "AW88298 daemon started (poll=${POLL_INTERVAL}s, HDA=$HDA_DEV)"
 setup_amp
+LAST_SUSPEND=$(suspend_count)
 
 while true; do
+    # After a system resume, re-run the full init (including the HDA
+    # D3->D0 power cycle that wakes the SN6180's I2S link). Give the HDA
+    # driver a moment to finish its own resume first.
+    SUSPEND_NOW=$(suspend_count)
+    if [[ "$SUSPEND_NOW" != "$LAST_SUSPEND" ]]; then
+        LAST_SUSPEND="$SUSPEND_NOW"
+        log "System resumed from suspend, re-initialising"
+        sleep 1
+        LAST_STREAM=""
+        setup_amp
+    fi
+
     # Read the current DAC 0x11 stream
     STREAM=$($HDAVERB $HDA_DEV 0x11 0xf06 0 2>/dev/null | grep "value" | awk '{print $NF}')
 
@@ -221,20 +292,23 @@ while true; do
         LAST_STREAM="$STREAM"
     fi
 
-    # Verify DAC 0x11 is still on channel R and the formats match
+    # Verify DAC 0x11 is still on channel R, DAC 0x22 is still on the
+    # same stream with channel L, and the formats match
     if [[ "$STREAM" != "0x0" ]]; then
         CURRENT=$($HDAVERB $HDA_DEV 0x11 0xf06 0 2>/dev/null | grep "value" | awk '{print $NF}')
         EXPECTED_R=$(printf "0x%x" $(( ((($CURRENT >> 4) & 0xF) << 4) | 1 )))
+        EXPECTED_L=$(printf "0x%x" $(( ((($CURRENT >> 4) & 0xF) << 4) | 0 )))
+        CURRENT_22=$($HDAVERB $HDA_DEV 0x22 0xf06 0 2>/dev/null | grep "value" | awk '{print $NF}')
         FMT_11=$($HDAVERB $HDA_DEV 0x11 0xa00 0 2>/dev/null | grep "value" | awk '{print $NF}')
         FMT_22=$($HDAVERB $HDA_DEV 0x22 0xa00 0 2>/dev/null | grep "value" | awk '{print $NF}')
-        if [[ "$CURRENT" != "$EXPECTED_R" || "$FMT_11" != "$FMT_22" ]]; then
+        if [[ "$CURRENT" != "$EXPECTED_R" || "$CURRENT_22" != "$EXPECTED_L" \
+              || "$FMT_11" != "$FMT_22" ]]; then
             apply_stream "$CURRENT"
         fi
 
-        # Check that the AW88298 is still powered on (it may power
-        # itself down after suspend)
-        AMP_ST=$($I2CGET -y $I2C_BUS $I2C_ADDR 0x04 w 2>/dev/null)
-        if [[ "$AMP_ST" == "0x0340" || "$AMP_ST" == "0x0300" || "$AMP_ST" == "0x0540" ]]; then
+        # Check that the AW88298 is still powered on (it loses its
+        # registers across deep/S3 suspend)
+        if amp_powered_down; then
             log "AW88298 powered down, bringing it back up..."
             setup_amp
         fi
